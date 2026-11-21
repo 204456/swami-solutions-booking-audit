@@ -1,0 +1,263 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Audit workspace | Booking Sync Audit</title><link rel="stylesheet" href="/style.css"><link rel="icon" type="image/png" href="/swami-brand.png"></head>
+<body><main><nav aria-label="Main navigation"><a class="brand" href="/"><img src="/swami-brand.png" alt="" width="32" height="32">Swami Solutions</a>
+<div class="links"><a href="/audit">Audit workspace</a><a class="nav-link" href="/request">Request an audit</a></div></nav>
+<section id="audit-workspace">
+<h2>Audit workspace</h2>
+<p>Choose two CSV files that share a meeting identifier. Select the ID and status columns for each file. Your files stay in this browser.</p>
+<form id="audit">
+<div class="files">
+<label>Booking system<input id="bookings" type="file" accept=".csv,text/csv"></label>
+<label>CRM<input id="crm" type="file" accept=".csv,text/csv"></label>
+</div>
+<button type="button" id="sample">Run sample audit</button><button type="submit">Read my files</button>
+</form>
+<form id="mapping" hidden>
+<p>Use the same type of identifier on both sides. For example, select the Calendly event ID in both exports.</p>
+<div class="files">
+<label>Booking ID column<select id="left-id" required></select></label>
+<label>Booking status column<select id="left-status" required></select></label>
+<label>CRM ID column<select id="right-id" required></select></label>
+<label>CRM status column<select id="right-status" required></select></label>
+</div>
+<button type="submit">Compare mapped files</button>
+</form>
+<p id="notice" role="status"></p>
+</section>
+<section id="results" hidden>
+<h2 id="results-title" tabindex="-1">Audit results</h2>
+<div class="cards" id="cards"></div>
+<div class="report-controls">
+<label>Filter findings<select id="finding-filter">
+<option value="">All findings</option><option value="Missing">Missing records</option>
+<option value="Duplicate">Duplicates</option><option value="Status">Status mismatches</option>
+</select></label><label>Find a booking ID<input id="finding-search" type="search"></label>
+</div><p id="visible-count" role="status"></p>
+<button type="button" id="download">Download audit report (CSV)</button>
+<div class="scroll"><table id="table"><thead><tr><th scope="col">Booking ID</th><th scope="col">Issue</th><th scope="col">Booking system</th><th scope="col">CRM</th><th scope="col">What to check</th></tr></thead><tbody></tbody></table></div>
+</section>
+<script>
+const bookingSample = 'booking_id,status\nBK-101,Scheduled\nBK-102,Scheduled\nBK-103,Completed\nBK-104,Cancelled';
+const crmSample = 'booking_id,status\nBK-101,Scheduled\nBK-103,Completed\nBK-103,Completed\nBK-104,Scheduled';
+
+function parseCsv(source, name) {
+  const rows = [];
+  let row = [], value = '', quoted = false, closed = false;
+  const input = source.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
+  for (const char of input + '\n') {
+    if (char === '"') {
+      if (quoted) { quoted = false; closed = true; }
+      else if (closed) { value += '"'; quoted = true; closed = false; }
+      else if (!value) { quoted = true; }
+      else { throw new Error(name + ' contains an invalid quote.'); }
+    } else if (quoted) {
+      value += char;
+    } else if (char === ',' || char === '\n') {
+      row.push(value.trim());
+      value = '';
+      closed = false;
+      if (char === '\n') {
+        if (row.some(Boolean)) rows.push(row);
+        row = [];
+      }
+    } else {
+      if (closed) throw new Error(name + ' contains text after a closing quote.');
+      value += char;
+    }
+  }
+  if (quoted) throw new Error(name + ' contains an unclosed quote.');
+  const headers = rows.shift();
+  if (!headers || headers.length < 2) throw new Error(name + ' needs at least two columns.');
+  return {headers, rows, name};
+}
+
+function indexCsv({headers, rows, name}, idIndex, statusIndex) {
+  if (idIndex === statusIndex || idIndex < 0 || statusIndex < 0) {
+    throw new Error(name + ' needs separate ID and status columns.');
+  }
+  return rows.reduce((index, fields, position) => {
+    const id = fields[idIndex], status = fields[statusIndex];
+    if (fields.length !== headers.length || !id || !status) {
+      throw new Error(name + ' has an incomplete record at data row ' + (position + 1) + '.');
+    }
+    if (!index.has(id)) index.set(id, []);
+    index.get(id).push(status);
+    return index;
+  }, new Map());
+}
+
+const nextChecks = {
+  'Missing from CRM': 'Check both export date ranges, sync filters and the integration activity.',
+  'Missing from booking system': 'Check the CRM record source and whether the booking export covers it.',
+  'Duplicate in CRM': 'Check whether calendar sync and the booking connector both log this meeting.',
+  'Duplicate in booking system': 'Review the source export for repeated meeting IDs.',
+  'Status mismatch': 'Check the cancellation or reschedule and how the meeting outcome is mapped.'
+};
+
+function compare(bookings, crm) {
+  const findings = [];
+  const normalize = status => status.toLowerCase().replace(/^cancelled$/, 'canceled');
+  for (const id of new Set([...bookings.keys(), ...crm.keys()])) {
+    const left = bookings.get(id) || [], right = crm.get(id) || [];
+    const add = issue => findings.push([id, issue, left.join(', ') || '—', right.join(', ') || '—', nextChecks[issue]]);
+    if (!left.length) add('Missing from booking system');
+    if (!right.length) add('Missing from CRM');
+    if (left.length > 1) add('Duplicate in booking system');
+    if (right.length > 1) add('Duplicate in CRM');
+    if (left.length && right.length) {
+      const leftStatuses = new Set(left.map(normalize));
+      const rightStatuses = new Set(right.map(normalize));
+      if (leftStatuses.size !== rightStatuses.size ||
+          [...leftStatuses].some(status => !rightStatuses.has(status))) add('Status mismatch');
+    }
+  }
+  return findings;
+}
+
+function reportCsv(findings) {
+  const headers = ['Booking ID', 'Issue', 'Booking system', 'CRM', 'What to check'];
+  return [headers, ...findings].map(row => row.map(value => {
+    const safe = /^[=+\-@\t\r\n]/.test(value) ? "'" + value : value;
+    return '"' + safe.replaceAll('"', '""') + '"';
+  }).join(',')).join('\r\n') + '\r\n';
+}
+
+const $ = id => document.getElementById(id);
+let reportRows = [];
+function render(left, right, label) {
+  if (left.size && right.size && !Array.from(left.keys()).some(id => right.has(id))) {
+    throw new Error('No shared IDs found. Check that both columns use the same identifier and both exports cover the same period.');
+  }
+  const findings = compare(left, right);
+  reportRows = findings;
+  $('notice').className = '';
+  $('notice').textContent = label + (findings.length ? ' · ' + findings.length + ' findings' : ' · No differences found');
+  $('cards').replaceChildren();
+  for (const [prefix, title] of [['Missing', 'Missing records'], ['Duplicate', 'Duplicates'], ['Status', 'Status mismatches']]) {
+    const card = document.createElement('div');
+    card.className = 'card';
+    const count = document.createElement('strong');
+    count.textContent = findings.filter(row => row[1].startsWith(prefix)).length;
+    card.append(count, title);
+    $('cards').append(card);
+  }
+  $('finding-filter').value = '';
+  $('finding-search').value = '';
+  showFindings();
+  $('results').hidden = false;
+}
+
+function showFindings() {
+  const search = $('finding-search').value.trim().toLowerCase();
+  const filter = $('finding-filter').value;
+  const visible = reportRows.filter(row =>
+    row[0].toLowerCase().includes(search) && row[1].startsWith(filter));
+  const body = $('table').tBodies[0];
+  body.replaceChildren();
+  for (const finding of visible) {
+    const row = body.insertRow();
+    for (const value of finding) row.insertCell().textContent = value;
+  }
+  $('visible-count').textContent = 'Showing ' + visible.length + ' of ' + reportRows.length + ' findings';
+  $('table').hidden = !visible.length;
+}
+
+$('finding-filter').addEventListener('change', showFindings);
+$('finding-search').addEventListener('input', showFindings);
+$('download').addEventListener('click', () => {
+  const blob = new Blob(['\uFEFF', reportCsv(reportRows)], {type: 'text/csv;charset=utf-8'});
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = 'booking-sync-audit-report.csv';
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+});
+
+let latestRun = 0;
+let parsedFiles;
+function populateColumns(side, {headers}) {
+  for (const [suffix, aliases] of [
+    ['id', ['booking_id', 'event_id', 'meeting_id']],
+    ['status', ['status', 'meeting_status', 'meeting_outcome']]
+  ]) {
+    const select = $(side + '-' + suffix);
+    select.replaceChildren(new Option('Choose a column', ''));
+    headers.forEach((header, index) => {
+      select.add(new Option((header || 'Unnamed column') + ' (' + (index + 1) + ')', index));
+    });
+    const match = headers.findIndex(header =>
+      aliases.includes(header.toLowerCase().replace(/\s+/g, '_')));
+    if (match >= 0) select.value = String(match);
+  }
+}
+
+function showError(error) {
+  $('notice').className = 'error';
+  $('notice').textContent = error.message;
+}
+
+for (const id of ['bookings', 'crm']) {
+  $(id).addEventListener('change', () => {
+    ++latestRun;
+    parsedFiles = undefined;
+    $('mapping').hidden = true;
+    $('results').hidden = true;
+    $('notice').className = '';
+    $('notice').textContent = '';
+  });
+}
+
+$('mapping').addEventListener('submit', event => {
+  event.preventDefault();
+  if (!parsedFiles) return;
+  $('results').hidden = true;
+  try {
+    const indexed = parsedFiles.map((file, index) => {
+      const side = index === 0 ? 'left' : 'right';
+      const fields = ['id', 'status'].map(field => $(side + '-' + field).value);
+      if (fields.includes('')) throw new Error('Choose all four columns.');
+      return indexCsv(file, ...fields.map(Number));
+    });
+    render(...indexed, 'Your files');
+  } catch (error) {
+    showError(error);
+  }
+});
+$('sample').addEventListener('click', () => {
+  ++latestRun;
+  $('mapping').hidden = true;
+  render(indexCsv(parseCsv(bookingSample, 'Booking CSV'), 0, 1),
+    indexCsv(parseCsv(crmSample, 'CRM CSV'), 0, 1), 'Sample data');
+});
+$('audit').addEventListener('submit', async event => {
+  event.preventDefault();
+  const run = ++latestRun;
+  parsedFiles = undefined;
+  $('mapping').hidden = true;
+  $('results').hidden = true;
+  $('notice').className = '';
+  $('notice').textContent = 'Reading files…';
+  try {
+    const [left, right] = ['bookings', 'crm'].map(id => $(id).files[0]);
+    if (!left || !right) throw new Error('Choose both CSV files.');
+    if ([left, right].some(file => file.size > 5 * 1024 * 1024)) {
+      throw new Error('Choose CSV files of 5 MB or less.');
+    }
+    const [bookingText, crmText] = await Promise.all([left.text(), right.text()]);
+    if (run !== latestRun) return;
+    parsedFiles = [parseCsv(bookingText, 'Booking CSV'), parseCsv(crmText, 'CRM CSV')];
+    populateColumns('left', parsedFiles[0]);
+    populateColumns('right', parsedFiles[1]);
+    $('mapping').hidden = false;
+    $('notice').textContent = 'Confirm the four columns, then compare.';
+  } catch (error) {
+    if (run === latestRun) showError(error);
+  }
+});
+
+if (new URLSearchParams(location.search).get('sample') === '1') $('sample').click();
+</script><footer>Swami Solutions · Booking Sync Audit</footer></main></body></html>
