@@ -25,7 +25,11 @@ def get(url, origin, token):
     target = urlsplit(url)
     if target.scheme != "https" or target.netloc != urlsplit(origin).netloc:
         raise ValueError("Unexpected API host.")
-    request = Request(url, headers={"Authorization": f"Bearer {token}", "Accept": "application/json"})
+    request = Request(url, headers={
+        "Authorization": f"Bearer {token.strip()}",
+        "Accept": "application/json",
+        "User-Agent": "SwamiSolutionsBookingAudit/1.0",
+    })
     with build_opener(NoRedirect()).open(request, timeout=30) as response:
         return json.load(response)
 
