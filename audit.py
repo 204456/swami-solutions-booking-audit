@@ -1,6 +1,7 @@
 """Read-only Calendly / HubSpot audit. Python 3.10+, standard library only."""
 import argparse
 import json
+from html import unescape
 import os
 import re
 import time
@@ -72,7 +73,15 @@ def hubspot_meetings(token, property_name, events):
         page = get(f"{CRM}/crm/v3/objects/meetings?{urlencode(query)}", CRM, token)
         for meeting in page["results"]:
             fields = meeting["properties"]
-            event_id = key(fields.get(property_name))
+            reference = fields.get(property_name)
+            if property_name == "hs_meeting_body":
+                candidates = set(re.findall(
+                    r'https://calendly\.com/events/([0-9a-fA-F-]{36})(?=[/?"\s<>]|$)',
+                    unescape(reference or ""),
+                ))
+                event_id = next(iter(candidates)) if len(candidates) == 1 else ""
+            else:
+                event_id = key(reference)
             if not event_id:
                 absent_reference += 1
             elif event_id in events:
@@ -119,14 +128,14 @@ def run(args):
         return audit({"demo-1": "active", "demo-2": "active", "demo-3": "canceled"},
                      {"demo-2": [("200", "SCHEDULED"), ("201", "SCHEDULED")],
                       "demo-3": [("300", "SCHEDULED")]}, 0, 0)
-    required = ("CALENDLY_TOKEN", "HUBSPOT_TOKEN", "HUBSPOT_EVENT_PROPERTY")
+    required = ("CALENDLY_TOKEN", "HUBSPOT_TOKEN")
     missing = [name for name in required if not os.environ.get(name)]
     if missing:
         raise ValueError("Missing environment settings: " + ", ".join(missing))
     now = datetime.now(timezone.utc)
-    events = calendly_events(os.environ[required[0]], now - timedelta(days=args.days), now)
+    events = calendly_events(os.environ[required[0]], now - timedelta(days=args.days), now + timedelta(days=args.days))
     matched, absent_reference, outside_scope = hubspot_meetings(
-        os.environ[required[1]], os.environ[required[2]], events)
+        os.environ[required[1]], os.environ.get("HUBSPOT_EVENT_PROPERTY") or "hs_meeting_body", events)
     return audit(events, matched, absent_reference, outside_scope)
 
 
